@@ -7,23 +7,25 @@ task 는 로봇 PC 에서 돈다. 웹 화면 · 음성은 웹 PC 에 있고 다�
 바깥 일(이동 · 관측 · 집기 · 방송)은 생성할 때 받은 io 객체로 한다. io 가 갖춰야 할 것(ROS 노드나 시험용 가짜):
   get_design(design_id, should_abort) -> (ok, reason, design)   설계 조회(/d2/hmi/get_design, design/1 dict). 제한 시간은 io 가 건다
   services_ready() -> [이름]                        아직 안 떠 있는 서버 이름들(없으면 빈 목록, 기다리지 않는다)
-  move_to(target, should_abort) -> (ok, reason)
+  move_to(target, should_abort, speed_ratio=1.0) -> (ok, reason)  복구 뒤 첫 이동만 비율 지정
   check_progress(block_ids, should_abort) -> (ok, reason, rows)   rows = {block_id: {state, dx_m, dy_m, dz_m, top_z_m}}
   pick_place(goal, should_abort) -> (ok, reason)    goal = TaskPlanner.next_block 의 FOUND dict
+  request_stop(reason) -> (ok, message)             정지 노드에 먼저 세우라고 요청(응답은 접수 여부)
   publish_state(dict) · publish_progress(dict)
-move_to · check_progress · pick_place 는 지금 답을 기다리는 시간 제한을 두지 않는다. 제한 값은 W121에서 정해졌고(IRD 7장 TIMEOUT —
-robot.yaml timeout.service_s 5 · move_to_s 30 · pick_place_s 90) 거는 것은 W119 에서 한다. 대신 기다리는 동안
+move_to · check_progress · pick_place 는 io 가 robot.yaml 의 제한 시간(service_s 5 · move_to_s 45 · pick_place_s 90)을 건다.
+시간 초과 때 request_stop(reason) 으로 정지 노드에 먼저 요청하고, stopped 신호를 확인하기 전에는 복구하지 않는다. 기다리는 동안
 should_abort() 가 참이 되면(정지 신호 · Ctrl+C) 곧바로 빠져나와 (False, 'STOPPED') 로 돌려주고, 진행 중인 pick_place 목표는 취소한다.
 
-범위: 자동 조립 상태 11개 + 기록(CSV · run_id, W065 — RunLogger). 스캔 상태(SCAN_*) · get_design · save_build · 웹 끊김(hmi_lost)은 W119.
+범위: 자동 조립 상태 11개 + 기록(CSV · run_id, W065 — RunLogger), 설계 조회 · 결과 저장 · 시간 제한(W119 일부).
+스캔 상태(SCAN_*) · 웹 끊김(hmi_lost)은 W119 에 남아 있다.
 run_id 는 조립을 실제로 출발시킬 때(READY → CHECK) 새로 만든다. 정지 · 복구 · 공급 보충 뒤 계속할 때는 같은 ID 를 쓴다.
 끝난 조립의 build/1 요약은 last_build(최근 결과 표시용)와 pending_builds(run_id 별 미전송 요약)에 둔다.
 /d2/hmi/save_build 로 보내는 일은 task 노드가 하고(네트워크 대기는 이 클래스의 잠금 밖), 이 클래스는 무엇을 보낼지(builds_to_send) ·
 답이 오면 어떻게 할지(build_result)만 정한다. 저장이 확인된 run_id 만 목록에서 지운다 — 실패 · 시간 초과 · 잘못된 답은 요약을 남긴다.
 WAIT_SUPPLY(공급 채우기 · [계속])는 05 작업분류 W119 ②의 일부지만 SDD 5장 상태표에 있어 W044 에서 먼저 구현했다 — **W119 완료가 아니다**
-(W119 는 get_design · 스캔 흐름 · DB 점검 · builds · 웹 끊김이 더 남아 있다).
-아직 구현하지 않은 것(W119): ① 복구(RECOVER) 때 첫 move_to 를 저속으로 — 인터페이스는 W121에서 정해졌다(MoveTo.speed_ratio,
-robot.yaml recover.speed_ratio 0.5) ② 시간 제한(위). 조립 중이 아닐 때(IDLE · READY · DONE) 정지됐다 풀린 뒤 돌아갈 곳은 SDD 에
+(W119 는 스캔 흐름 · 웹 끊김이 더 남아 있다).
+복구(RECOVER) 뒤 첫 성공한 move_to 는 robot.yaml recover.speed_ratio(0.5)로 움직인다. 조립 중이 아닐 때(IDLE · READY · DONE)
+정지됐다 풀린 뒤 돌아갈 곳은 SDD 에
 없어서 가장 가까운 규칙(비조립 RECOVER → IDLE)만 따른다(IRD 12장 W121 다시 확인 대상).
 """
 import copy
@@ -53,10 +55,13 @@ def wait_until(event, should_abort, poll_s=0.05, timeout_s=None):
     정지 처리가 막히지 않게 하려고 task_node 의 모든 기다림이 이것을 거친다.
     """
     deadline = None if timeout_s is None else time.monotonic() + timeout_s
-    while not event.wait(poll_s):
+    while True:
         if should_abort() or (deadline is not None and time.monotonic() >= deadline):
             return False
-    return True
+        wait_s = poll_s if deadline is None else min(poll_s, max(0.0, deadline - time.monotonic()))
+        if event.wait(wait_s):
+            # 이미 켜진 이벤트도 취소 · 시간 초과보다 우선하지 않는다. 경계에서 늦은 성공을 적용하지 않기 위해서다
+            return not should_abort() and (deadline is None or time.monotonic() < deadline)
 
 
 class TaskManager:
@@ -65,7 +70,7 @@ class TaskManager:
     들어오는 것(콜백 스레드): command(HmiCommand) · on_intent(음성) · on_safety(정지 노드) · on_gripper · shutdown.
     나가는 것: io 로 /d2/task/state · /d2/task/progress 방송, move_to · check_progress · pick_place 호출.
     바깥 영향: 로봇은 pick_place · move_to 를 통해서만 움직인다(이 클래스는 팔을 직접 안 건드린다).
-    실패: 알려진 실패 코드(IRD 7장)는 SDD 7.1 표대로 처리한다(TIMEOUT · ERROR · GRIPPER_NO_RESPONSE 는 정식 코드이고 → ERROR).
+    실패: TIMEOUT 은 먼저 정지 요청 후 정지 상태를 기다린다(IRD 7장). ERROR · GRIPPER_NO_RESPONSE 는 ERROR 로 간다.
     IRD 에 없는 reason 도 같은 공통 분기로 일반 실패 → ERROR 로 간다.
     정지 노드가 멈추면(safety/state stopped) 어느 상태에서든 STOPPED 로 가고, 잠금이 풀린 신호가 새로 오면 RECOVER 로 간다.
     """
@@ -103,6 +108,8 @@ class TaskManager:
         self._plan_retry = 0                      # PLAN_FAILED 다시 계획 횟수
         self._grasp_stage = 0                     # GRASP_FAILED: 1 = 같은 칸 재시도 중, 2 = 다음 칸 시도 중
         self._shutdown = False
+        self._timeout_pending = False             # 정지 요청의 성공 응답만으로는 서 있다고 볼 수 없다. stopped 신호가 필요하다
+        self._recover_slow = False                # 복구 뒤 첫 이동이 성공할 때까지 저속을 유지한다
         for run_id, summary in self.logger.load_pending():
             self.pending_builds[run_id] = summary
             self._build_ready.add(run_id)         # 이미 디스크에 있다
@@ -205,9 +212,9 @@ class TaskManager:
         return isinstance(body, dict) and body.get('ok') is True
 
     def halted(self):
-        """멈춰야 하면 참 — 정지 노드가 stopped 를 보냈거나 끝내는 중. io 의 기다림이 이것을 should_abort 로 쓴다."""
+        """정지 신호 · 종료 · 시간 초과 뒤 정지 확인 대기면 참. io 가 새 동작을 막고 기다림을 중단할 때 쓴다."""
         st = self.safety
-        return self._shutdown or bool(st and st.get('stopped'))
+        return self._shutdown or self._timeout_pending or bool(st and st.get('stopped'))
 
     def command(self, cmd, design_id=''):
         """화면 버튼 명령(HmiCommand, 다리가 웹 화면 대신 부른다). 반환: (success, reason).
@@ -222,11 +229,7 @@ class TaskManager:
         if cmd == 'select_design':
             return self._lookup_then(design_id, 'select')
         if cmd == 'start':
-            with self._lock:
-                target = self._start_lookup_target(design_id)
-                if target is None:
-                    return self._start()
-            return self._lookup_then(target, 'start')
+            return self._lookup_then(design_id, 'start')
         with self._lock:
             return self._reject('', '이 명령은 아직 없다(스캔 흐름은 W119)' if cmd == 'scan' else f'모르는 명령: {cmd}')
 
@@ -277,9 +280,13 @@ class TaskManager:
     # ---------- 상태별 일 ----------
     def _check(self):
         """CHECK: 관측 자세로 → 모든 블록을 진행 확인 → 어긋남이 있으면 ERROR, 없으면 SELECT."""
-        ok, why = self.io.move_to('observe', self.halted)
+        if self._recover_slow:
+            ok, why = self.io.move_to('observe', self.halted, speed_ratio=self.cfg['recover']['speed_ratio'])
+        else:
+            ok, why = self.io.move_to('observe', self.halted)
         if not ok:
             return self._failed(why, '관측 자세 이동')
+        self._recover_slow = False
         if not self._observe([b['block_id'] for b in self.planner.blocks]):
             return None
         problems = self.planner.judge()
@@ -327,8 +334,7 @@ class TaskManager:
         elif why == 'SLOT_EMPTY':
             self._slot_empty()
         else:
-            # 정지류 · BUSY 는 _failed 가 따로 처리한다. TIMEOUT · ERROR · GRIPPER_NO_RESPONSE 는 IRD 7장 정식 코드이고
-            # SDD 7.1 이 ERROR 로 정했다. IRD 에 없는 reason 도 같은 공통 분기(일반 실패 → ERROR)를 탄다
+            # TIMEOUT 은 정지 노드에 요청하고 상태를 확인한다. 그 밖의 정식 코드 · 모르는 코드는 공통 분기를 탄다
             self._failed(why, f'{self.goal["block_id"]} 집기·놓기', log=False)
 
     def _verify(self):
@@ -383,7 +389,7 @@ class TaskManager:
         """RECOVER: 조립 중이었으면 쥔 블록이 없는지 확인(gripper/state)하고 진행 확인부터 다시 한다. 쥐고 있거나 모르면 ERROR.
 
         조립 중이 아니었으면(IDLE · READY · DONE 에서 정지) IDLE 로 간다 — SDD 5장의 비조립 RECOVER → IDLE 규칙(IRD 12장 W121 다시 확인 대상).
-        복구 때의 '저속'(MoveTo.speed_ratio · recover.speed_ratio)은 아직 안 건다(W119).
+        조립 중 복구는 첫 관측 이동에 recover.speed_ratio 를 쓰며, 실패했으면 다음 시도도 저속을 유지한다.
         """
         if not self._assembling:
             self.planner, self.design_id, self.block_id = None, None, None
@@ -393,15 +399,18 @@ class TaskManager:
         grip = self.gripper
         if grip is None or grip.get('grasped'):
             return self._to_error('블록을 쥐고 있거나 그리퍼 상태를 모른다. 사람이 확인한 뒤 [다시 시작]')
+        self._recover_slow = True
         self._set('CHECK', None, '진행 확인부터 다시 합니다')
         return None
 
     def _error(self):
-        """ERROR: 로봇은 서 있다. 들어온 뒤 잠금이 풀린 safety/state 가 새로 오면([다시 시작]) RECOVER 로 간다.
+        """ERROR: 사람이 확인할 때까지 기다린다. 정지 확인 대기 중이면 stopped 신호 전에는 복구를 막는다.
 
         정지 노드의 resume 은 잠겨 있지 않아도 safety/state 를 다시 내보내므로(최신 main safety_stop_node), 그것이 신호다.
         """
         with self._lock:
+            if self._timeout_pending:
+                return                         # 정지 상태를 한 번도 못 받았다면 새 unlocked 신호도 복구 허가가 아니다
             if self._unlocked_since(self._entered_count):
                 self._assembling = True
                 self._set('RECOVER', None, '다시 시작 — 쥔 블록을 확인합니다')
@@ -445,12 +454,25 @@ class TaskManager:
             self._set('WAIT_SUPPLY', None, '공급이 필요해요. 관측 자세로 갑니다')
 
     def _failed(self, reason, where, log=True):
-        """집기·놓기 말고 이동 · 관측 호출이 실패했을 때. 정지류는 STOPPED, BUSY 는 같은 상태에서 다시, 그 밖은 모두 ERROR.
+        """이동 · 관측 · 집기 실패를 처리한다. TIMEOUT 은 잠금 밖에서 정지 요청 후 상태 확인, 정지류는 STOPPED, BUSY 는 재시도.
 
         모르는 reason(IRD 7장에 없는 문자열)도 이름을 따로 다루지 않고 일반 실패로 ERROR 에 보낸다. 글자는 알림에 그대로 적는다.
         """
         if log:
             self.logger.log('fail', self.block_id, f'{where}: {reason or "이유 없음"}')
+        if reason == 'TIMEOUT':
+            with self._lock:
+                self._timeout_pending = True
+            try:
+                ok, message = self.io.request_stop('TIMEOUT')    # 파일 기록 대기 · 상태 복구보다 먼저, 잠금 밖에서 보낸다
+            except Exception as e:              # 정지 요청 자체가 실패해도 다음 이동을 막고 사람에게 알린다
+                ok, message = False, repr(e)
+            with self._lock:
+                if self.safety and self.safety.get('stopped'):
+                    self._enter_stopped()
+                else:
+                    self._to_error(f'{where}: TIMEOUT — 정지 상태 확인 대기(요청 {"접수" if ok else "실패"}: {message})')
+            return
         if reason in STOP_REASONS:             # 정지 노드의 신호를 기다린다
             self._enter_stopped()
         elif reason == 'BUSY':                 # 기다렸다 다시: 같은 상태에 머무르면 다음 단계가 다시 부른다
@@ -496,6 +518,10 @@ class TaskManager:
         ③ 잠금 안: 더 새 요청이 있거나 · 상태가 바뀌었거나 · 정지 · 종료 중이면 답을 버리고, 아니면 검증해서 적용한다.
         """
         with self._lock:
+            if mode == 'start':
+                design_id = self._start_lookup_target(design_id)
+                if design_id is None:
+                    return self._start()
             if mode == 'select' and self.state not in ('IDLE', 'READY', 'DONE'):
                 return self._reject(self._busy_reason(), '지금은 설계를 바꿀 수 없다')
             if not design_id:
@@ -593,6 +619,8 @@ class TaskManager:
         missing = self.io.services_ready()
         if missing:
             return False, '', f'서버가 안 떠 있다: {", ".join(missing)}'
+        if self._timeout_pending:
+            return False, 'STOPPED', '시간 초과 뒤 정지 상태 확인을 기다린다'
         st = self.safety
         if st is None:
             return False, '', '정지 노드 신호를 아직 못 받았다'
@@ -620,6 +648,7 @@ class TaskManager:
     def _enter_stopped(self):
         """STOPPED 로 간다. 조립 중이었는지 적어 두고(RECOVER 가 쓴다), 눌려 있던 [계속]은 버린다."""
         with self._lock:
+            self._timeout_pending = False
             if self.state == 'STOPPED':
                 return
             self._assembling = self.state in RUN_STATES
@@ -659,6 +688,7 @@ class TaskManager:
             self._finish_run('STOPPED')
         self.logger.clear()
         self.run_id = None
+        self._recover_slow = False
 
     def _busy_reason(self):
         """거절할 때 쓰는 기존 코드: 정지 중이면 STOPPED, 그 밖에는 BUSY."""

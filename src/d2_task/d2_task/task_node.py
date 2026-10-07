@@ -6,6 +6,7 @@
         /d2/gripper/state (JSON gripper_state/1)
 제공하는 것: /d2/task/check_design (JsonQuery — 검사 묶음 DesignChecker, 요청 = blocks/1 글자, 응답 = check_result/1 글자)
 부르는 것: /d2/motion/move_to (MoveTo), /d2/vision/check_progress (CheckProgress), /d2/motion/pick_place (액션 PickPlace),
+        /d2/safety/stop (StopRequest — 시간 초과 · Ctrl+C 때 먼저 정지 요청),
         /d2/hmi/save_build (JsonQuery — 끝난 조립의 build/1 요약, 저장이 확인될 때까지 TaskManager 가 들고 있고 여기서 비동기로 보낸다)
 내보내는 것: /d2/task/state (JSON state/1), /d2/task/progress (JSON progress/1) — 늦게 붙는 쪽(다리)도 마지막 값을 받게 TRANSIENT_LOCAL
 기록(CSV): ROS 파라미터 log_dir 아래 <run_id>.csv — 기본은 홈 아래 d2_data/runs(저장소 밖), `~` 는 홈으로 바뀐다. 빈 값을 주면 파일 기록이 꺼지고 run_id 만 만든다
@@ -13,7 +14,7 @@
         원격 조회가 실패해도 로컬 파일로 몰래 대신하지 않는다. 웹 없이 개발할 때만 파라미터 design_source:=local 로 명시하고
         recipe_dir 아래 <design_id>.recipe.json 을 읽는다(assembly.recipe/1.0 또는 cad_recipe/1.0 — E-44).
 바깥 영향: pick_place · move_to 를 통해 로봇이 움직인다. 이 노드가 팔을 직접 움직이지는 않는다.
-Ctrl+C: 기다리는 중인 모든 호출이 빠져나오고 진행 중인 pick_place 목표를 취소한다(서기는 pick_place 가 한다).
+Ctrl+C: 중단 플래그 · 목표 취소 · 정지 요청 뒤에만 파일 기록을 마무리한다. 시간 초과도 목표 취소와 정지 요청을 먼저 보낸다.
 """
 import json
 import logging
@@ -26,7 +27,7 @@ import rclpy
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from d2_interfaces.action import PickPlace
-from d2_interfaces.srv import CheckProgress, HmiCommand, JsonQuery, MoveTo
+from d2_interfaces.srv import CheckProgress, HmiCommand, JsonQuery, MoveTo, StopRequest
 from d2_safety.safe_stop import init_ros
 from geometry_msgs.msg import Pose
 from rclpy.action import ActionClient
@@ -73,7 +74,7 @@ class TaskNode(Node):
     """
 
     def __init__(self):
-        """설정을 읽고 서비스 · 클라이언트 · 구독 · 방송을 만든다. 파라미터 recipe_dir 은 비어 있으면 설계를 못 고르고, log_dir 이 비면 기록 파일을 안 쓴다."""
+        """설정과 ROS 통신을 만든다. 로컬 설계는 design_source=local 과 recipe_dir 을 함께 주며, log_dir 이 비면 파일을 안 쓴다."""
         super().__init__('task')
         self.declare_parameter('recipe_dir', '')         # design_source:=local 일 때만 쓰는 레시피 폴더(개발용)
         self.declare_parameter('design_source', 'remote')  # remote = /d2/hmi/get_design(기본) · local = recipe_dir 파일(웹 없이 개발할 때 명시)
@@ -94,7 +95,10 @@ class TaskNode(Node):
         self.pick_cli = ActionClient(self, PickPlace, '/d2/motion/pick_place', callback_group=cb)
         self.save_cli = self.create_client(JsonQuery, '/d2/hmi/save_build', callback_group=cb)
         self.design_cli = self.create_client(JsonQuery, '/d2/hmi/get_design', callback_group=cb)
+        self.stop_cli = self.create_client(StopRequest, '/d2/safety/stop', callback_group=cb)
         self.service_s = cfg['timeout']['service_s']      # 서비스 한 번의 제한 시간 · save_build 다시 보내기 간격 (robot.yaml)
+        self.move_to_s = cfg['timeout']['move_to_s']
+        self.pick_place_s = cfg['timeout']['pick_place_s']
         self.sender = BuildSender(self.manager, self._call_save, self.save_cli.remove_pending_request,
                                   self.save_cli.service_is_ready, self.service_s)
         self.state_pub = self.create_publisher(String, '/d2/task/state', LATCHED_QOS)
@@ -136,7 +140,7 @@ class TaskNode(Node):
             self.manager.on_intent(d.get('intent'), d.get('design_id'))
 
     def _on_command(self, req, res):
-        """/d2/hmi/command 요청을 TaskManager 에 넘기고 바로 답한다."""
+        """/d2/hmi/command 를 처리한다. 설계 조회가 있으면 service_s 초 안에서 기다린 뒤 결과를 답한다."""
         res.success, res.reason = self.manager.command(req.cmd, req.design_id)
         return res
 
@@ -201,30 +205,58 @@ class TaskNode(Node):
             waiting.append('/d2/motion/pick_place')
         return waiting
 
-    def _call(self, client, request, should_abort):
-        """서비스를 부르고 답을 기다린다. 기다리는 중 중단 신호가 오면 요청을 버리고 None."""
+    def _call(self, client, request, should_abort, timeout_s):
+        """서비스를 비동기로 부르고 timeout_s 초까지 기다린다. 반환: (응답, reason), 실패 때 응답은 None.
+
+        중단 · 시간 초과 때 future 를 추적에서 지운다. 이동 서비스는 이 조작으로 로봇이 서지 않으므로 호출자가 정지 요청을 해야 한다.
+        """
+        if should_abort():
+            return None, 'STOPPED'
         future = client.call_async(request)
         done = threading.Event()
         future.add_done_callback(lambda _f: done.set())
-        if not wait_until(done, should_abort):
+        try:
+            if not wait_until(done, should_abort, timeout_s=timeout_s):
+                client.remove_pending_request(future)
+                return None, ('STOPPED' if should_abort() else 'TIMEOUT')
+            return future.result(), ''
+        except KeyboardInterrupt:
             client.remove_pending_request(future)
-            return None
-        return future.result()
+            raise
+        except Exception as e:
+            client.remove_pending_request(future)
+            self.get_logger().error(f'서비스 응답 실패: {e!r}')
+            return None, 'ERROR'
 
-    def move_to(self, target, should_abort):
-        """/d2/motion/move_to. 반환: (성공, reason). 중단되면 (False, 'STOPPED')."""
+    def move_to(self, target, should_abort, speed_ratio=1.0):
+        """정해진 자세로 이동한다. speed_ratio = 평소 속도 대비 비율. move_to_s 초 초과는 TIMEOUT(관리자가 정지 요청).
+
+        반환: (성공, reason). 중단 때 STOPPED, 통신 실패 때 ERROR. ROS 요청의 시간 초과만으로 이동이 취소되지는 않는다.
+        """
         req = MoveTo.Request()
-        req.target = target
-        res = self._call(self.move_cli, req, should_abort)
-        return (False, 'STOPPED') if res is None else (res.success, res.reason)
+        req.target, req.speed_ratio = target, speed_ratio
+        res, why = self._call(self.move_cli, req, should_abort, self.move_to_s)
+        return (False, why or 'ERROR') if res is None else (res.success, res.reason)
+
+    def request_stop(self, reason):
+        """/d2/safety/stop 에 source=task 와 reason 을 보낸다. 반환: (접수, 설명); 물리적 정지 완료 응답은 아니다.
+
+        service_s 초 안에 답이 없거나 서버가 없으면 실패를 알린다. 종료 중에도 executor 가 살아 있는 동안 먼저 정지 요청을 보낸다.
+        """
+        if not self.stop_cli.service_is_ready():
+            return False, '정지 서비스가 없다. 펜던트로 정지를 확인하세요'
+        req = StopRequest.Request()
+        req.source, req.reason = 'task', reason
+        res, why = self._call(self.stop_cli, req, lambda: not rclpy.ok(), self.service_s)
+        return (False, why or 'ERROR') if res is None else (res.success, res.message)
 
     def check_progress(self, block_ids, should_abort):
-        """/d2/vision/check_progress. 반환: (성공, reason, {block_id: {state, dx_m, dy_m, dz_m, top_z_m}}). 중단되면 (False, 'STOPPED', {})."""
+        """진행 확인을 service_s 초 안에 받는다. 반환: (성공, reason, 블록별 관측). 중단 · 시간 초과 · 실패 때 관측은 빈 dict."""
         req = CheckProgress.Request()
         req.block_ids = list(block_ids)
-        res = self._call(self.check_cli, req, should_abort)
+        res, why = self._call(self.check_cli, req, should_abort, self.service_s)
         if res is None:
-            return False, 'STOPPED', {}
+            return False, why or 'ERROR', {}
         if not res.success:
             return False, res.reason, {}
         n = len(res.block_ids)
@@ -237,18 +269,22 @@ class TaskNode(Node):
     def pick_place(self, goal, should_abort):
         """블록 1개 pick_place 액션을 보내고 결과를 기다린다. 반환: (성공, reason).
 
-        기다리는 중 중단 신호가 오면 목표를 취소하고 (False, 'STOPPED') 또는 (False, 'CANCELED'). 취소가 늦게 받아져도 취소한다.
+        목표 수락부터 결과까지 합쳐 pick_place_s 초를 쓴다. 초과하면 먼저 취소하고 TIMEOUT(관리자가 정지 요청).
+        중단 신호 때도 목표를 취소한다. 목표 수락이 늦어도 받아지는 즉시 취소한다.
         """
+        if should_abort():
+            return False, 'STOPPED'
         g = PickPlace.Goal()
         g.block_id, g.supply_slot, g.grasp = goal['block_id'], goal['supply_slot'], goal['grasp']
         g.pick_pose, g.place_pose = to_pose(goal['pick_pose']), to_pose(goal['place_pose'])
+        deadline = time.monotonic() + self.pick_place_s
         sent = self.pick_cli.send_goal_async(g)
         accepted = threading.Event()
         sent.add_done_callback(lambda _f: accepted.set())
         try:
-            if not wait_until(accepted, should_abort):
+            if not wait_until(accepted, should_abort, timeout_s=max(0.0, deadline - time.monotonic())):
                 sent.add_done_callback(self._cancel_late)      # 아직 답이 없던 목표는 받아지는 대로 바로 취소
-                return False, 'STOPPED'
+                return False, ('STOPPED' if should_abort() else 'TIMEOUT')
         except KeyboardInterrupt:                              # Ctrl+C: 받아지는 대로 취소하고 끝낸다
             sent.add_done_callback(self._cancel_late)
             raise
@@ -258,12 +294,15 @@ class TaskNode(Node):
         with self._active_lock:
             self._active = handle
         finished = threading.Event()
-        result = handle.get_result_async()
-        result.add_done_callback(lambda _f: finished.set())
         try:
-            if not wait_until(finished, should_abort):
-                handle.cancel_goal_async()
-                return False, 'CANCELED'
+            result = handle.get_result_async()
+            result.add_done_callback(lambda _f: finished.set())
+            if not wait_until(finished, should_abort, timeout_s=max(0.0, deadline - time.monotonic())):
+                try:
+                    handle.cancel_goal_async()
+                except Exception as e:
+                    self.get_logger().error(f'목표 취소 요청 실패: {e!r}')   # 취소 오류로 TIMEOUT 을 잃으면 정지 서비스도 건너뛴다
+                return False, ('CANCELED' if should_abort() else 'TIMEOUT')
             r = result.result().result
             return r.success, r.reason
         except KeyboardInterrupt:                              # Ctrl+C: _active 를 지우기 전에 목표를 취소한다
@@ -300,7 +339,7 @@ class TaskNode(Node):
 
 
 def main():
-    """task 노드를 켠다. executor 는 다른 스레드에서 돌리고, 이 스레드가 상태표를 한 단계씩 돌린다. Ctrl+C 면 진행 중인 집기·놓기를 취소한다."""
+    """task 상태표와 executor 를 돌린다. Ctrl+C 는 목표 취소 · 정지 서비스 요청 뒤 제한 있는 기록 마무리를 한다."""
     logging.basicConfig(level=logging.INFO, format='[%(name)s] %(message)s')
     init_ros()
     node = TaskNode()
@@ -315,6 +354,9 @@ def main():
     except KeyboardInterrupt:
         node.manager.shutdown()                    # ① 중단 신호 → ② 진행 중인 목표 취소 요청 → ③ 기록 마무리(finally)
         node.cancel_active()
+        ok, message = node.request_stop('CTRL_C')  # 이동 서비스는 future 를 버리는 것만으로 서지 않는다
+        if not ok:
+            node.get_logger().error(f'종료 때 정지 요청 실패: {message}')
     finally:
         node.manager.finalize(LOG_FLUSH_S)
         executor.shutdown(timeout_sec=1.0)
